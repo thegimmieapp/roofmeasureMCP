@@ -771,6 +771,7 @@ GABLE_MIN_EDGE_M = 2.5        # a gable end is a wing's full width, never a shor
 PEEL_MIN_M2 = 12.0            # a lower roof level must be at least this big ...
 PEEL_MIN_STEP_M = 0.4         # ... and sit behind a real step in the elevation model
 MAX_PEEL_DEPTH = 2
+PARTITION_TRIGGER = 0.30      # single-volume fit score (rms + 0.5 p90, m) above which blocks are tested
 MAX_GABLE_CANDIDATES = 4      # gable hypotheses tested in combination (2^4 plans)
 PLANE_GABLE_CREDIT_M = 0.10   # fit-score credit for a gable the fitted planes also show
 
@@ -922,7 +923,8 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
                   axis_hint: float | None = None, depth: int = 0,
                   labels: np.ndarray | None = None, planes: dict | None = None,
                   force_flat: bool = False, ground: np.ndarray | None = None,
-                  known: np.ndarray | None = None) -> RoofGraph:
+                  known: np.ndarray | None = None, partition: bool = False, no_gables: bool = False,
+                  forbid_gable_near: np.ndarray | None = None, wall_gable_near: np.ndarray | None = None) -> RoofGraph:
     """Full framing-model roof for one footprint.
 
     1. Flat sections known from the fitted planes are cut out first (stage A).
@@ -1023,6 +1025,7 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
             return g
         outline = simplify_outline(outline, px, MIN_JOG_M)
         outline = rectilinearize(outline, axis_hint, px=px)
+        outline = orthogonalize_outline(outline, axis_hint, px)
         if not _valid_ring(outline):
             from shapely.geometry import Polygon
             fixed = Polygon(np.column_stack([outline[:, 1], -outline[:, 0]])).buffer(0)
@@ -1059,7 +1062,31 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
         # ---- gables are hypotheses: build every combination of the candidates
         # (strongest MAX_GABLE_CANDIDATES) and keep the plan the elevation
         # model agrees with best; the plain hip plan is always a candidate ----
-        cands = sorted(spans, key=lambda e: -spans[e][2])[:MAX_GABLE_CANDIDATES]
+        if forbid_gable_near is not None:
+            # an edge on a wall shared with another roof block is a wall, not a
+            # gable end: the neighbour's slope contaminates the elevation there
+            rr = max(int(0.8 / px), 2)
+            hh, ww = forbid_gable_near.shape
+            for e in list(spans):
+                mid = (outline[e] + outline[(e + 1) % nn]) / 2.0
+                yy, xx = int(round(mid[0])), int(round(mid[1]))
+                if forbid_gable_near[max(yy - rr, 0):min(yy + rr + 1, hh), max(xx - rr, 0):min(xx + rr + 1, ww)].any():
+                    spans.pop(e)
+        if wall_gable_near is not None and not no_gables:
+            # A side that runs along a TALLER block's wall is a wall side: the
+            # slopes tie into the wall and the ridge runs straight into it, so
+            # the side is a gable-type edge (cross-hip wing). It is only a
+            # hypothesis; the elevation fit still decides.
+            rr = max(int(0.8 / px), 2)
+            hh, ww = wall_gable_near.shape
+            for e in range(nn):
+                if elen[e] < GABLE_MIN_EDGE_M:
+                    continue
+                mid = (outline[e] + outline[(e + 1) % nn]) / 2.0
+                yy, xx = int(round(mid[0])), int(round(mid[1]))
+                if wall_gable_near[max(yy - rr, 0):min(yy + rr + 1, hh), max(xx - rr, 0):min(xx + rr + 1, ww)].any():
+                    spans[e] = (0.0, 1.0, tan * elen[e] / 2.0 + 10.0)
+        cands = [] if no_gables else sorted(spans, key=lambda e: -spans[e][2])[:MAX_GABLE_CANDIDATES]
         best = None
         for k in range(len(cands) + 1):
             for combo in combinations(cands, k):
@@ -1118,7 +1145,22 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
     r = (dsm - model)[sel] if sel.any() else np.array([0.0])
     g.info.update({"eave_z": round(ze, 2), "fit_rms_m": round(float(np.sqrt(np.mean(r * r))), 2),
                    "p90_m": round(float(np.percentile(np.abs(r), 90)), 2),
-                   "bias_m": round(float(np.mean(r)), 2), "lower_regions": len(lower_regions), "depth": depth})
+                   "bias_m": round(float(np.mean(r)), 2), "lower_regions": len(lower_regions), "depth": depth,
+                   "outline_px": outline})
+    # ---- several roof blocks side by side: when the single-pitch model is a
+    # poor fit and the footprint has inside corners, test the block-by-block
+    # alternative (each block its own eave height and pitch) ----
+    if partition and depth == 0 and not force_flat and outline is not None:
+        single_score = g.info["fit_rms_m"] + 0.5 * g.info["p90_m"]
+        if single_score > PARTITION_TRIGGER:
+            from .volumes import frame_blocks
+            gp, pinfo = frame_blocks(dsm, main, outline, px_x, px_y, axis_hint, labels, planes, ground, known,
+                                     single_score)
+            g.info["partition_try"] = pinfo
+            if gp is not None:
+                gp.info["partition_try"] = pinfo
+                gp.info["outline_px"] = outline
+                return gp
     # ---- lower levels ----
     next_fid = 1000 * (depth + 1)
     for reg, is_flat in lower_regions:
@@ -1296,3 +1338,98 @@ def rectilinearize(outline_px: np.ndarray, axis_deg: float | None, max_len_m: fl
         keep.pop()
     R = np.array(keep)
     return R if _valid_ring(R) else P
+
+
+def orthogonalize_outline(outline_px: np.ndarray, axis_deg: float | None, px: float = 0.1,
+                          tol_deg: float = 12.0, keep_diag_m: float = 6.0) -> np.ndarray:
+    """Snap a house outline to a strict rectilinear ring.
+
+    Every edge within tol_deg of a building axis becomes exactly axis
+    parallel (corner = intersection of consecutive edge lines), so every
+    corner is 90 or 270 degrees: no eave or rake meets another at an acute
+    angle. Long diagonals (a real 45 degree bay, longer than keep_diag_m) are
+    kept; the corners beside them are 135 degrees. Returns the input when
+    the snapped ring is invalid or changes the area by more than 12 percent.
+    """
+    P = np.asarray(outline_px, float)
+    n = len(P)
+    if n < 4 or axis_deg is None:
+        return P
+    th = math.radians(axis_deg)
+    ca, sa = math.cos(th), math.sin(th)
+    ctr = P.mean(axis=0)
+
+    def to_uv(p):
+        y, x = p[0] - ctr[0], p[1] - ctr[1]
+        return np.array([x * ca + y * sa, -x * sa + y * ca])
+
+    def to_yx(q):
+        return np.array([ctr[0] + (q[0] * sa + q[1] * ca), ctr[1] + (q[0] * ca - q[1] * sa)])
+
+    Q = [to_uv(p) for p in P]
+    # classify edges: 'h' (along u), 'v' (along v) or 'd' (kept diagonal)
+    kind, coord, wgt = [], [], []
+    for i in range(n):
+        a, b = Q[i], Q[(i + 1) % n]
+        d = b - a
+        L = float(np.hypot(*d))
+        off = math.degrees(math.atan2(abs(d[1]), abs(d[0])))
+        if L * px > keep_diag_m and tol_deg < off < 90.0 - tol_deg:
+            kind.append("d"); coord.append(0.0); wgt.append(L)
+        elif abs(d[0]) >= abs(d[1]):
+            kind.append("h"); coord.append(((a[1] + b[1]) / 2.0)); wgt.append(L)
+        else:
+            kind.append("v"); coord.append(((a[0] + b[0]) / 2.0)); wgt.append(L)
+    # merge consecutive same-direction edges (a staircase of jogs collapses to a line)
+    groups = []
+    for i in range(n):
+        if groups and groups[-1]["kind"] == kind[i] and kind[i] != "d":
+            gp = groups[-1]
+            gp["coord"] = (gp["coord"] * gp["w"] + coord[i] * wgt[i]) / (gp["w"] + wgt[i]); gp["w"] += wgt[i]
+        else:
+            groups.append({"kind": kind[i], "coord": coord[i], "w": wgt[i], "i": i})
+    if len(groups) > 1 and groups[0]["kind"] == groups[-1]["kind"] and groups[0]["kind"] != "d":
+        gp = groups.pop()
+        g0 = groups[0]
+        g0["coord"] = (g0["coord"] * g0["w"] + gp["coord"] * gp["w"]) / (g0["w"] + gp["w"]); g0["w"] += gp["w"]
+    if len(groups) < 4:
+        return P
+    out = []
+    m = len(groups)
+    for i in range(m):
+        a, b = groups[i], groups[(i + 1) % m]
+        if a["kind"] == "d" or b["kind"] == "d":
+            # keep the original vertex where a diagonal meets an axis edge, projected onto the axis line
+            src = Q[groups[(i + 1) % m]["i"]]
+            if a["kind"] == "h":
+                out.append(np.array([src[0], a["coord"]]))
+            elif a["kind"] == "v":
+                out.append(np.array([a["coord"], src[1]]))
+            elif b["kind"] == "h":
+                out.append(np.array([src[0], b["coord"]]))
+            elif b["kind"] == "v":
+                out.append(np.array([b["coord"], src[1]]))
+            else:
+                out.append(src)
+        elif a["kind"] == b["kind"]:
+            continue
+        elif a["kind"] == "h":                       # h then v: corner at (v.coord, h.coord)
+            out.append(np.array([b["coord"], a["coord"]]))
+        else:
+            out.append(np.array([a["coord"], b["coord"]]))
+    if len(out) < 4:
+        return P
+    R = np.array([to_yx(q) for q in out])
+    keep = [R[0]]
+    for q in R[1:]:
+        if np.hypot(*(q - keep[-1])) > 0.5:
+            keep.append(q)
+    if len(keep) > 1 and np.hypot(*(keep[0] - keep[-1])) <= 0.5:
+        keep.pop()
+    R = np.array(keep)
+    if len(R) < 4 or not _valid_ring(R):
+        return P
+    a0 = abs(_signed_area(P)); a1 = abs(_signed_area(R))
+    if a0 <= 0 or abs(a1 - a0) / a0 > 0.12:
+        return P
+    return R

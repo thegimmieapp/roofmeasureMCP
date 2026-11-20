@@ -1365,3 +1365,49 @@ def complete_canopy_runs(poly: np.ndarray, dsm: np.ndarray, ground: np.ndarray, 
         guard = 0
     out = np.array([to_yx(q) for q in P])
     return out, completed, float(added_px * px_m * px_m)
+
+
+def eave_visibility(poly: np.ndarray, dsm: np.ndarray, ground: np.ndarray, px_m: float,
+                    cliff_m: float = 0.8) -> float:
+    """Share of the outline (by length) whose eave is plainly visible.
+
+    A real, visible eave is a cliff: the roof edge sits well above whatever
+    is just outside it (ground, lawn, a lower roof). Where tree canopy hides
+    the eave there is no cliff, because the canopy continues outward at or
+    above the roof edge. Returns 0..1. Used to decide whether a tree-line
+    completion is warranted at all: when the eave line is visible all the way
+    round there is nothing to complete.
+    """
+    from matplotlib.path import Path as MplPath
+    n = len(poly)
+    h, w = dsm.shape
+    mpl = MplPath(poly[:, ::-1])
+    vis = tot = 0.0
+    for k in range(n):
+        a, b = poly[k].astype(float), poly[(k + 1) % n].astype(float)
+        d = b - a
+        L = math.hypot(*d)
+        if L * px_m < 1.0:
+            continue
+        u = d / L
+        nrm = np.array([-u[1], u[0]])
+        mid = (a + b) / 2.0
+        if mpl.contains_point(((mid + nrm * (1.0 / px_m))[1], (mid + nrm * (1.0 / px_m))[0])):
+            nrm = -nrm
+        good = seen = 0
+        for t in (0.15, 0.3, 0.45, 0.6, 0.75, 0.9):
+            p_in = a + d * t - nrm * (0.4 / px_m)
+            p_out = a + d * t + nrm * (0.9 / px_m)
+            yi, xi = int(round(p_in[0])), int(round(p_in[1]))
+            yo, xo = int(round(p_out[0])), int(round(p_out[1]))
+            if not (0 <= yi < h and 0 <= xi < w and 0 <= yo < h and 0 <= xo < w):
+                continue
+            seen += 1
+            h_in = float(dsm[yi, xi] - ground[yi, xi])
+            h_out = float(dsm[yo, xo] - ground[yo, xo])
+            if h_in - h_out >= cliff_m or h_out < 0.8:
+                good += 1
+        if seen:
+            vis += L * (good / seen)
+            tot += L
+    return vis / tot if tot > 0 else 1.0

@@ -40,11 +40,16 @@ def measure_address_full(address: str, quality: str = "LOW", radius_m: float = 6
             raise solar.SolarAPIError("dataLayers response missing dsmUrl/maskUrl")
         dsm, px_x, px_y = solar.fetch_geotiff(dsm_url)
         mask, _, _ = solar.fetch_geotiff(mask_url)
+        try:      # the aerial feeds the shading cross-check; a failed download only skips that check
+            rgb_full = solar.fetch_geotiff_rgb(layers["rgbUrl"]) if layers.get("rgbUrl") else None
+        except Exception:
+            rgb_full = None
         m, detail = measure_from_rasters(dsm, mask > 0, px_x, px_y, formatted, lat, lng,
-                                         insights=insights, include_outbuildings=include_outbuildings)
+                                         insights=insights, include_outbuildings=include_outbuildings,
+                                         rgb=rgb_full)
         m.imagery_date = geometry._fmt_date(layers.get("imageryDate"))
         m.imagery_quality = layers.get("imageryQuality", insights.get("imageryQuality", ""))
-        rgb = solar.fetch_geotiff_rgb(layers["rgbUrl"]) if (want_rgb and layers.get("rgbUrl")) else None
+        rgb = rgb_full if want_rgb else None
         return m, detail, crop_rgb(rgb, detail)
     except Exception as exc:  # graceful fallback
         m = geometry.estimate_from_segments(insights, formatted, lat, lng)
@@ -54,7 +59,7 @@ def measure_address_full(address: str, quality: str = "LOW", radius_m: float = 6
 
 def measure_from_rasters(dsm: np.ndarray, mask: np.ndarray, px_x: float, px_y: float,
                          address: str, lat: float, lng: float, insights: dict | None = None,
-                         include_outbuildings: bool = False):
+                         include_outbuildings: bool = False, rgb: np.ndarray | None = None):
     """Measure from already-downloaded rasters (used by the live pipeline and
     by the offline calibration harness). Returns (RoofMeasurements, detail).
 
@@ -76,9 +81,10 @@ def measure_from_rasters(dsm: np.ndarray, mask: np.ndarray, px_x: float, px_y: f
     y0, y1 = max(int(ys.min()) - margin, 0), min(int(ys.max()) + margin + 1, h)
     x0, x1 = max(int(xs.min()) - margin, 0), min(int(xs.max()) + margin + 1, w)
     crop = (y0, y1, x0, x1)
+    rgb_c = rgb[y0:y1, x0:x1] if (rgb is not None and rgb.shape[:2] == (h, w)) else None
     dsm, mask, roof, cand = dsm[y0:y1, x0:x1], mask[y0:y1, x0:x1], roof[y0:y1, x0:x1], cand[y0:y1, x0:x1]
     ground = ground_model(dsm, px_x, px_y)
-    main, main_detail = _measure_structure(dsm, roof, ground, px_x, px_y, address, lat, lng)
+    main, main_detail = _measure_structure(dsm, roof, ground, px_x, px_y, address, lat, lng, rgb=rgb_c)
     main_detail.crop = crop
     if grown_pct > 10:
         main.notes.append(
@@ -178,12 +184,13 @@ def _assess_confidence(m: RoofMeasurements, dsm, roof, ground, px_x, px_y, insig
         m.confidence = "HIGH"
 
 
-def _measure_structure(dsm, roof, ground, px_x, px_y, address, lat, lng):
+def _measure_structure(dsm, roof, ground, px_x, px_y, address, lat, lng, rgb=None):
     m, detail = geometry.measure_from_dsm(dsm, roof, px_x, px_y, address, lat, lng,
                                           return_detail=True)
     detail.dsm = dsm
     detail.ground = ground
     detail.roof_mask = roof
+    detail.rgb = rgb          # the aerial on the same grid: input to the shading cross-check
     _attach_skeleton(m, detail, px_x)
     _apply_eave_rake_margin(m)
     return m, detail
@@ -328,6 +335,7 @@ def _building_center_px(shape, lat, lng, px_x, px_y, insights):
     return (cy, cx)
 
 
+EAVE_VISIBLE_SKIP = 0.75       # eave visible along at least this share of the outline: no tree-line completion
 FRAMING_FIT_P90_M = 0.60     # framing model accepted when the DSM agrees this closely (90th pct)
 FRAMING_FIT_RMS_M = 0.45
 FRAMING_FIT_BIAS_M = 0.30
@@ -363,13 +371,25 @@ def _attach_skeleton(m: RoofMeasurements, detail, px_m: float) -> None:
         ground = getattr(detail, "ground", None)
         canopy_runs = 0; canopy_added_m2 = 0.0
         labels_seen = detail.labels > 0            # planes the segmentation really found
+        eave_vis = 1.0
         if dsm is not None and ground is not None:
-            outline, restored = wfm.complete_occluded_corners(outline, dsm, ground, px_m)
-            # tree-line runs: the eave line is completed from the house geometry
-            outline, canopy_runs, canopy_added_m2 = wfm.complete_canopy_runs(outline, dsm, ground, px_m, axis_deg=axis)
-            outline = rgm_rect(outline, axis, px=px_m)
-            if restored or canopy_runs:
-                detail.labels = wfm.extend_labels_to_outline(detail.labels, outline)
+            # Completion is a last resort: only when canopy really hides the
+            # eave. When the eave line is visible all the way round (a cliff
+            # to ground or a lower roof along almost every edge) the outline
+            # is the house, and nothing is guessed.
+            eave_vis = wfm.eave_visibility(outline, dsm, ground, px_m)
+            if eave_vis < EAVE_VISIBLE_SKIP:
+                outline, restored = wfm.complete_occluded_corners(outline, dsm, ground, px_m)
+                # tree-line runs: the eave line is completed from the house geometry
+                outline, canopy_runs, canopy_added_m2 = wfm.complete_canopy_runs(outline, dsm, ground, px_m, axis_deg=axis)
+                if canopy_added_m2 * 10.7639 < 5.0:
+                    canopy_runs = 0                  # a no-op completion is not reported
+                outline = rgm_rect(outline, axis, px=px_m)
+                if restored or canopy_runs:
+                    detail.labels = wfm.extend_labels_to_outline(detail.labels, outline)
+            else:
+                outline = rgm_rect(outline, axis, px=px_m)
+        detail.eave_visibility = eave_vis
         # elevation that is roof, not canopy: where the plane segmentation
         # found a plane before any completion (no plane exists under a tree)
         known = labels_seen.copy()
@@ -384,9 +404,13 @@ def _attach_skeleton(m: RoofMeasurements, detail, px_m: float) -> None:
             foot = (detail.labels > 0)
             if getattr(detail, "roof_mask", None) is not None:
                 foot = foot | detail.roof_mask        # the footprint, including facets segmentation dropped
-            g = rgm.generate_roof(detail.dsm.astype(float), foot, detail.px_x, detail.px_y,
-                                  axis_hint=axis, labels=detail.labels, planes=detail.planes,
-                                  ground=getattr(detail, "ground", None), known=known)
+            from . import qa as qam
+            g, qa_rep, qa_log = qam.generate_with_qa(detail.dsm.astype(float), foot, detail.px_x, detail.px_y,
+                                                     axis, detail.labels, detail.planes,
+                                                     getattr(detail, "ground", None), known,
+                                                     rgb=(getattr(detail, "rgb", None) if getattr(getattr(detail, "rgb", None), "shape", (0,))[:2] == detail.dsm.shape else None))
+            detail.qa = qa_rep.to_dict(); detail.qa_attempts = qa_log
+            detail.shading = g.info.get("shading") if g.ok else None
             fit = g.info if g.ok else {}
             p90 = fit.get("p90_m", 9.9); rms = fit.get("fit_rms_m", 9.9); bias = abs(fit.get("bias_m", 9.9))
             mask_px = float((detail.labels > 0).sum())
@@ -404,7 +428,7 @@ def _attach_skeleton(m: RoofMeasurements, detail, px_m: float) -> None:
             # (at 3/12 a wrong hip plan fits the heights within inches)
             supported = support["support"] >= FRAMING_MIN_SUPPORT and len_ratio <= FRAMING_MAX_LEN_RATIO
             if g.ok and 0.80 <= area_ratio <= 1.20 and g.totals.get("eaves_ft") and supported:
-                g.outline = outline
+                g.outline = g.info.get("outline_px", outline)
                 g.polys_ready = True
                 wf = g
                 gables = fit.get("gables_chosen") or {}
@@ -419,6 +443,8 @@ def _attach_skeleton(m: RoofMeasurements, detail, px_m: float) -> None:
                             "usual: a pitch change, a lower section or tree cover is likely. Field verify "
                             "ridge and valley lengths before ordering.")
                     m.notes.append("Framing-plan confidence: MEDIUM (elevation agreement " + agree + ").")
+                    if m.confidence in ("", "HIGH"):
+                        m.confidence = "MEDIUM"
                 framing_note = (
                     "Roof model: framing plan. Ridges, hips and valleys are generated from the eave "
                     "line the way the roof is framed (hips from outside corners, valleys from inside "
@@ -476,7 +502,7 @@ def _attach_skeleton(m: RoofMeasurements, detail, px_m: float) -> None:
         # can have. Where the measured plane creases total clearly more
         # (a lower section or extra wing the single-pitch plan simplified),
         # order from the larger figure and say so; the diagram stays framed.
-        if framing_note and not framing_confirmed and plane_wf is not wf and plane_wf.ok:
+        if framing_note and not framing_confirmed and plane_wf is not wf and plane_wf.ok and not (wf.info or {}).get('partition'):
             pt = plane_wf.totals
             bumped = []
             keys = (("ridges_ft", "ridges"), ("hips_ft", "hips"), ("valleys_ft", "valleys"))
@@ -529,6 +555,28 @@ def _attach_skeleton(m: RoofMeasurements, detail, px_m: float) -> None:
                 f"corners on the building axes (about {canopy_added_m2 * 10.7639:.0f} sq ft of plan area "
                 "recovered). The elevation under the canopy was not used for pitch or lines. Field verify "
                 "those eaves.")
+        qa_d = getattr(detail, "qa", None)
+        if qa_d:
+            blocks = (wf.info or {}).get("blocks")
+            if blocks:
+                m.notes.append(
+                    f"Roof blocks: the elevation model shows {blocks} separate roof blocks (their own ridges and "
+                    "eave heights), so each is framed on its own instead of as one continuous roof.")
+            sh = getattr(detail, "shading", None)
+            if sh and sh.get("usable") and sh.get("verifiable_ft", 0) > 0:
+                m.notes.append(
+                    f"Shading check: the aerial's lighting (sun from about {sh['sun_az']:.0f} degrees, "
+                    f"fit {sh['r2']:.2f}) confirms {sh['supported_ft']:.0f} of {sh['verifiable_ft']:.0f} ft of "
+                    "ridges and hips that can be verified from brightness.")
+            if qa_d["passed"]:
+                m.notes.append(f"Geometry QA: passed ({qa_d['attempt']}; no acute corners, off-axis edges or "
+                               "unbuildable lines).")
+            else:
+                fails = sorted({i['code'] for i in qa_d['issues'] if i['severity'] == 'fail'})
+                m.notes.append("Geometry QA: NOT fully passed (" + ", ".join(fails) + "). The diagram is the best "
+                               "attempt; field verify the flagged areas before ordering.")
+                if m.confidence in ("", "HIGH"):
+                    m.confidence = "MEDIUM"
         if framing_note:
             m.notes.append(framing_note)
         else:
