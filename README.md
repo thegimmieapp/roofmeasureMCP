@@ -298,6 +298,31 @@ roofmeasure estimate "3708 Ebony Hollow Pass, Austin, TX 78739"   # prompts for 
 4. If high-resolution DSM data is not available for an address, it falls back
    to roof-segment statistics and clearly flags edge lengths as ESTIMATED.
 
+## US residential building rules (v0.7.1)
+
+Production US houses follow well-defined framing standards, and the roof
+model now treats them as hard rules rather than letting noisy elevation data
+override them:
+
+- Eave and rake lines run on the two building axes and meet at 90 degrees
+  (outside) or 270 degrees (inside) only. 45-degree eaves are no longer drawn;
+  a real bay is the rare exception and is field verified.
+- Asphalt shingles need 2:12 or steeper (IRC R905.2.2). A "flat" area the
+  elevation model reports at or above the eave that carries the same shingles
+  as the pitched roof (same color in the aerial) is the pitched roof with bad
+  elevation data (tree shadow, matching failure), not a flat roof. Its heights
+  are excluded from every fit and it is framed with the roof. A low-slope
+  section is kept only when it hangs below the eave (porch, patio cover,
+  carport on a ledger) or reads as a different material (membrane, metal).
+- When the measured-plane model breaks these rules (a shingled area under
+  2/12, or "roof" planes steeper than 18/12, which are walls or trees) and the
+  framed plan passes the geometry QA, the framed plan is used and the report
+  says why.
+
+Trigger: 1136 Leona St, Austin TX (Dec 12 2026). Under a tree shadow the
+elevation model read half of a 4/12 cross-hip roof as dead flat; v0.7.0 drew
+it as a 0/12 or 1/12 section. v0.7.1 frames the whole roof at 4/12.
+
 ## Accuracy notes
 
 This tool is free and uses the best publicly available elevation data. It is

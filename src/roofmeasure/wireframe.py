@@ -24,6 +24,10 @@ M_TO_FT = 3.280839895
 SQM_TO_SQFT = 10.76391041671
 
 MIN_CREASE_PIX = 6          # boundary pixels needed to form a crease
+# Eave and rake lines run on the two building axes and meet at 90 degrees
+# (Austin's rule: production US houses are framed square; a 45-degree bay
+# is the 1-in-1000 exception and is field verified, not drawn).
+ALLOW_45_EAVES = False
 MIN_CREASE_M = 0.45         # drop creases shorter than this (plan)
 NODE_SNAP_M = 0.6           # merge nodes within this distance
 OUTLINE_SNAP_M = 0.7        # crease ends within this of the outline snap to it
@@ -137,7 +141,7 @@ def regularize_outline(chain: np.ndarray, px_m: float, eps_m: float = 0.25,
             d90 = min(rel, 90.0 - rel)
             rel45 = (ang - axis0 - 45.0) % 90.0
             d45 = min(rel45, 90.0 - rel45)
-            if L * px_m >= 2.5 and d45 <= 12.0 and d45 < d90:
+            if L * px_m >= 2.5 and d45 <= 12.0 and d45 < d90:   # kept here; roofgraph.rectilinearize squares it off through the outside corner
                 snapped = ang - (rel45 if rel45 <= 45 else rel45 - 90.0)
             else:
                 snapped = ang - (rel if rel <= 45 else rel - 90.0)

@@ -513,7 +513,8 @@ def main_http():
 
     @mcp.custom_route("/health", methods=["GET"])
     async def _health(_request: Request):
-        return JSONResponse({"ok": True, "service": "roofmeasure-mcp"})
+        from . import __version__ as _v
+        return JSONResponse({"ok": True, "service": "roofmeasure-mcp", "version": _v})
 
     # ---- JSON API for websites (Dream Landscaper): X-API-Key: <LOTMEASURE_API_KEY>
     import hmac

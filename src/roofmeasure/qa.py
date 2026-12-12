@@ -28,6 +28,9 @@ Rules (each issue carries a code, severity and message):
   completed_visible_eave  tree-line completion was applied although the eave
                       line is visible.
 
+  non_square_corner   an outline corner that is not 90 (outside) or 270 (inside)
+                      degrees. Production US homes are framed square.
+
 Severity "fail" blocks a clean pass; "warn" is reported only.
 """
 
@@ -39,6 +42,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 MIN_CORNER_DEG = 89.0
+MAX_CORNER_DEV_DEG = 1.0     # outline corners are 90 (outside) or 270 (inside) degrees only
+ALLOW_BAY_45 = False          # see wireframe.ALLOW_45_EAVES
 OFF_AXIS_TOL_DEG = 8.0
 BAY_ANGLE_DEG = 45.0
 BAY_TOL_DEG = 5.0
@@ -109,6 +114,12 @@ def check_outline(outline_px: np.ndarray, px: float, axis_deg: float | None, rep
             rep.add("acute_corner", "fail",
                     f"outline corner of {a:.0f} degrees at ({P[i][1] * px:.1f} m, {P[i][0] * px:.1f} m): "
                     "eave and rake lines may not meet at less than 90 degrees", (P[i][0], P[i][1]))
+    for i, a in enumerate(ang):
+        dev = min(abs(a - 90.0), abs(a - 270.0))
+        if a >= MIN_CORNER_DEG and dev > MAX_CORNER_DEV_DEG + 2.0 and not ALLOW_BAY_45:
+            rep.add("non_square_corner", "fail",
+                    f"outline corner of {a:.0f} degrees: eaves meet at 90 degrees only (outside 90, inside 270)",
+                    (P[i][0], P[i][1]))
     th = math.radians(axis_deg or 0.0)
     for i in range(n):
         a, b = P[i], P[(i + 1) % n]
@@ -118,7 +129,7 @@ def check_outline(outline_px: np.ndarray, px: float, axis_deg: float | None, rep
             continue
         ed = math.degrees(math.atan2(d[0], d[1])) - (axis_deg or 0.0)
         off = abs(((ed + 45.0) % 90.0) - 45.0)               # distance to the nearest axis
-        if axis_deg is not None and off > OFF_AXIS_TOL_DEG and abs(off - BAY_ANGLE_DEG) > BAY_TOL_DEG:
+        if axis_deg is not None and off > OFF_AXIS_TOL_DEG and (not ALLOW_BAY_45 or abs(off - BAY_ANGLE_DEG) > BAY_TOL_DEG):
             rep.add("off_axis_edge", "fail",
                     f"outline edge of {L:.1f} m runs {off:.0f} degrees off the building axes", ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2))
     # jogs: a short edge between two parallel neighbours
@@ -262,9 +273,18 @@ def review(g, outline_px, px: float, axis_deg: float | None, attempt: str = "", 
 
 # ------------------------------------------------------------ the loop
 
+# failures that mean the chosen gable ends are wrong (lines that end in the
+# air, or slopes the aerial's lighting contradicts)
+HIP_RETRY_ON = {"shading_layout_mismatch", "dangling_crease"}
+
 ATTEMPTS = (
     ("single volume", {"partition": False}),
     ("roof blocks", {"partition": True}),
+    # production-home default when the gable evidence fails the rules: a
+    # plain equal-pitch hip roof on the same square eave line (gable ends are
+    # only drawn when they survive the QA; a wrong gable guess is worse than
+    # a hip, which keeps every line connected and every slope equal)
+    ("standard hip roof", {"partition": False, "no_gables": True}),
 )
 
 
@@ -274,9 +294,14 @@ def generate_with_qa(dsm, foot, px_x, px_y, axis_hint, labels, planes, ground, k
     from . import roofgraph as rg
     px = (px_x + px_y) / 2.0
     log, best = [], None
+    last_fails: list = []
     for name, opts in ATTEMPTS[:max_attempts]:
+        if name == "roof blocks" and "multi_level_suspected" not in last_fails:
+            continue                       # blocks only repair a multi-level misfit
+        if name == "standard hip roof" and not (set(last_fails) & HIP_RETRY_ON):
+            continue                       # only when the gable layout itself is contradicted
         g = rg.generate_roof(dsm, foot, px_x, px_y, axis_hint=axis_hint, labels=labels, planes=planes,
-                             ground=ground, known=known, **opts)
+                             ground=ground, known=known, rgb=rgb, **opts)
         if not g.ok:
             log.append({"attempt": name, "ok": False})
             continue
@@ -285,13 +310,13 @@ def generate_with_qa(dsm, foot, px_x, px_y, axis_hint, labels, planes, ground, k
             ring = _outline_from_edges(g)
         rep = review(g, ring, px, axis_hint, attempt=name, rgb=rgb)
         log.append({"attempt": name, "passed": rep.passed, "score": rep.score, "issues": rep.codes()})
+        if name == "standard hip roof" and not rep.passed:
+            continue                       # a hip guess is only used when it passes every rule
         if best is None or rep.score < best[1].score:
             best = (g, rep)
         if rep.passed:
             break
-        # only retry when a repair can address the failure
-        if "multi_level_suspected" not in rep.codes("fail") and name == "single volume":
-            break
+        last_fails = rep.codes("fail")
     if best is None:
         return rg.RoofGraph(), QAReport(passed=False).finish(), log
     g, rep = best

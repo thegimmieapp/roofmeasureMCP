@@ -1,6 +1,6 @@
 """RoofMeasure MCP - free satellite roof measurements + Xactimate-style estimating."""
 
-__version__ = "0.6.0"
+__version__ = "0.7.1"
 
 import sys as _sys
 

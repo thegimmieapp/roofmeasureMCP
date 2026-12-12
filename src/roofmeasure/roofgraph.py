@@ -193,6 +193,60 @@ def flat_sections(labels: np.ndarray, planes: dict, px: float, roof_rise: int | 
     return out
 
 
+FLAT_BELOW_EAVE_M = 0.20       # a porch / carport / patio cover hangs at least this far below the eave
+MATERIAL_CHROMA_TOL = 0.025    # chromaticity distance under which two roof areas are the same shingle
+MATERIAL_MIN_PX = 150
+
+
+def _lit_chroma(rgb: np.ndarray, region: np.ndarray):
+    """Median chromaticity (r, g share) and brightness of the sunlit part of a
+    region, or None when too little of it is lit (tree shadow)."""
+    if region.sum() < MATERIAL_MIN_PX:
+        return None
+    pix = rgb[region].astype(float)
+    lum = pix.mean(axis=1)
+    thr = max(np.percentile(lum, 50), 70.0)       # ignore shadowed pixels
+    lit = pix[lum >= thr]
+    if len(lit) < MATERIAL_MIN_PX:
+        return None
+    ssum = lit.sum(axis=1, keepdims=True) + 1e-6
+    ch = np.median(lit / ssum, axis=0)
+    return float(ch[0]), float(ch[1]), float(np.median(lit.mean(axis=1)))
+
+
+def flat_is_buildable(reg: np.ndarray, pitched: np.ndarray, dsm: np.ndarray, z_eave: float,
+                      px: float, rgb: np.ndarray | None, known: np.ndarray | None = None):
+    """US residential building rules for a low-slope section found inside a
+    pitched roof's footprint. Returns (keep_as_flat, reason).
+
+    Asphalt shingles may only be installed at 2:12 or steeper (IRC R905.2.2),
+    and a low-slope roof tied into a pitched roof is framed one of two ways:
+      * hung below the eave on a ledger (porch, patio cover, carport): its
+        surface sits clearly below the pitched roof's eave, or
+      * a separate low-slope roof (membrane, rolled roofing, metal) on its own
+        walls, which reads as a different material from the shingles.
+    A "flat" area at or above the eave that carries the same shingles as the
+    pitched roof fits neither: it is the pitched roof, and the elevation model
+    failed there (tree shadow, image-matching failure).
+    """
+    zf = float(np.median(dsm[reg]))
+    if zf <= z_eave - FLAT_BELOW_EAVE_M:
+        return True, {"keep": True, "rule": "below eave", "drop_m": round(z_eave - zf, 2)}
+    if rgb is None or getattr(rgb, "shape", (0,))[:2] != reg.shape:
+        return True, {"keep": True, "rule": "no imagery", "drop_m": round(z_eave - zf, 2)}
+    a = _lit_chroma(rgb, reg)
+    ref = pitched if known is None else (pitched & known)
+    b = _lit_chroma(rgb, ref) or _lit_chroma(rgb, pitched)
+    if a is None or b is None:
+        return True, {"keep": True, "rule": "material unreadable", "drop_m": round(z_eave - zf, 2)}
+    dist = math.hypot(a[0] - b[0], a[1] - b[1])
+    bright = a[2] / max(b[2], 1.0)
+    same = dist <= MATERIAL_CHROMA_TOL and 0.7 <= bright <= 1.4
+    return (not same), {"keep": not same, "rule": "same shingle as pitched roof" if same else "different material",
+                        "chroma_dist": round(dist, 4), "bright_ratio": round(bright, 2),
+                        "drop_m": round(z_eave - zf, 2)}
+
+
 def gable_edges(outline: np.ndarray, dsm: np.ndarray, mask: np.ndarray, z_eave: float,
                 px: float, tan: float) -> dict:
     """Gable ends along the outline: {edge index: (t0, t1, peak_m)}.
@@ -924,7 +978,8 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
                   labels: np.ndarray | None = None, planes: dict | None = None,
                   force_flat: bool = False, ground: np.ndarray | None = None,
                   known: np.ndarray | None = None, partition: bool = False, no_gables: bool = False,
-                  forbid_gable_near: np.ndarray | None = None, wall_gable_near: np.ndarray | None = None) -> RoofGraph:
+                  forbid_gable_near: np.ndarray | None = None, wall_gable_near: np.ndarray | None = None,
+                  rgb: np.ndarray | None = None) -> RoofGraph:
     """Full framing-model roof for one footprint.
 
     1. Flat sections known from the fitted planes are cut out first (stage A).
@@ -953,6 +1008,8 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
         main &= (dsm - ground) > MIN_ROOF_HEIGHT_M
         main = _largest_component(main) if main.any() else main
     lower_regions = []
+    flat_checks = []
+    unreliable = np.zeros_like(roof, dtype=bool)   # footprint whose elevation failed the building rules
     d_orig = _edt(roof, px)
     gm = _grad_mag(dsm, px)
     have_planes = labels is not None and planes is not None
@@ -975,6 +1032,15 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
                     if not (grown & ~reg).any():
                         break
                     reg |= grown
+                keep, why = flat_is_buildable(reg, main & ~reg, dsm, ze0, px, rgb, known)
+                flat_checks.append(why)
+                if not keep:
+                    # same shingled roof, elevation unreliable there (tree
+                    # shadow, matching failure): keep it in the pitched system
+                    # and keep its heights out of every fit
+                    known = known & ~reg
+                    unreliable |= reg
+                    continue
                 lower_regions.append((reg, True))
                 main &= ~reg
             if lower_regions:
@@ -1007,6 +1073,12 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
                     break
                 reg |= grown
             if reg.sum() * px * px < LOWER_SECTION_MIN_M2 * 1.5:
+                continue
+            keep, why = flat_is_buildable(reg, main & ~reg, dsm, ze0, px, rgb, known)
+            flat_checks.append(why)
+            if not keep:
+                known = known & ~reg
+                unreliable |= reg
                 continue
             lower_regions.append((reg, True))
             main &= ~reg
@@ -1143,6 +1215,8 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
         main = _largest_component(main)
     sel = main & known & np.isfinite(model) & (_edt(main, px) > 0.4)
     r = (dsm - model)[sel] if sel.any() else np.array([0.0])
+    g.info["flat_checks"] = flat_checks
+    g.unreliable = unreliable
     g.info.update({"eave_z": round(ze, 2), "fit_rms_m": round(float(np.sqrt(np.mean(r * r))), 2),
                    "p90_m": round(float(np.percentile(np.abs(r), 90)), 2),
                    "bias_m": round(float(np.mean(r)), 2), "lower_regions": len(lower_regions), "depth": depth,
@@ -1277,6 +1351,11 @@ def plan_support(plan_edges, plane_edges, px: float, tol_m: float = 1.0,
     return {"support": round(sup, 3), "coverage": round(cov, 3), "plan_len_m": round(la, 1), "plane_len_m": round(lb, 1)}
 
 
+def _allow_45() -> bool:
+    from .wireframe import ALLOW_45_EAVES
+    return ALLOW_45_EAVES
+
+
 def rectilinearize(outline_px: np.ndarray, axis_deg: float | None, max_len_m: float = 6.0,
                    px: float = 0.1) -> np.ndarray:
     """A house outline has edges on two axes only. Any edge more than 12
@@ -1317,7 +1396,7 @@ def rectilinearize(outline_px: np.ndarray, axis_deg: float | None, max_len_m: fl
             continue
         off = math.degrees(math.atan2(abs(d[1]), abs(d[0])))
         off = min(off, 90.0 - off)
-        if off <= 12.0 or L * px > max_len_m:
+        if off <= 12.0 or (L * px > max_len_m and _allow_45()):
             continue
         c1 = np.array([b[0], a[1]]); c2 = np.array([a[0], b[1]])
         # the corner outside the polygon (or the one that adds area)
