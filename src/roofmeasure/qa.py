@@ -279,6 +279,9 @@ HIP_RETRY_ON = {"shading_layout_mismatch", "dangling_crease"}
 
 ATTEMPTS = (
     ("single volume", {"partition": False}),
+    # the same roof with a flat section treated as a lower level instead of
+    # a block beside the pitched roof (used when the split layout fails)
+    ("flat as lower level", {"partition": False, "flat_split": False}),
     ("roof blocks", {"partition": True}),
     # production-home default when the gable evidence fails the rules: a
     # plain equal-pitch hip roof on the same square eave line (gable ends are
@@ -296,6 +299,8 @@ def generate_with_qa(dsm, foot, px_x, px_y, axis_hint, labels, planes, ground, k
     log, best = [], None
     last_fails: list = []
     for name, opts in ATTEMPTS[:max_attempts]:
+        if name == "flat as lower level" and not (log and log[0].get("flat_split")):
+            continue                       # only when the first attempt split off a flat block
         if name == "roof blocks" and "multi_level_suspected" not in last_fails:
             continue                       # blocks only repair a multi-level misfit
         if name == "standard hip roof" and not (set(last_fails) & HIP_RETRY_ON):
@@ -309,7 +314,8 @@ def generate_with_qa(dsm, foot, px_x, px_y, axis_hint, labels, planes, ground, k
         if ring is None:
             ring = _outline_from_edges(g)
         rep = review(g, ring, px, axis_hint, attempt=name, rgb=rgb)
-        log.append({"attempt": name, "passed": rep.passed, "score": rep.score, "issues": rep.codes()})
+        log.append({"attempt": name, "passed": rep.passed, "score": rep.score, "issues": rep.codes(),
+                    "flat_split": bool(g.info.get("flat_split"))})
         if name == "standard hip roof" and not rep.passed:
             continue                       # a hip guess is only used when it passes every rule
         if best is None or rep.score < best[1].score:

@@ -350,36 +350,23 @@ SHINGLE_MIN_RISE = 2            # IRC R905.2.2: asphalt shingles need 2:12 or st
 
 def plane_wireframe_violations(wf, framed=None) -> list:
     """Building-rule violations in a measured-plane wireframe (plain-language
-    reasons). Used to decide that a framed plan, which satisfies the rules by
-    construction, must win over it."""
-    out = []
+    reasons): "roof" planes steeper than RESIDENTIAL_MAX_RISE are walls or
+    tree crowns. A framed plan, which satisfies the rules by construction,
+    wins over a wireframe that has them."""
     try:
         pitches = {fid: int(str(p).split("/")[0]) for fid, p in (wf.face_pitch or {}).items()}
         areas = wf.face_plan_sqft or {}
     except Exception:
-        return out
-    if not pitches:
-        return out
-    tot = sum(areas.get(f, 0.0) for f in pitches) or 1.0
-    pitched = [f for f, r in pitches.items() if r > SHINGLE_MIN_RISE]
-    if pitched:
-        unrel = getattr(framed, "unreliable", None) if framed is not None else None
-        flat = sum(areas.get(f, 0.0) for f, r in pitches.items() if r < SHINGLE_MIN_RISE)
-        if flat >= 0.10 * tot and unrel is not None and unrel.any():
-            out.append(f"{flat:.0f} sq ft drawn below 2/12 where the aerial shows the same shingles as the pitched roof")
+        return []
     steep = sum(areas.get(f, 0.0) for f, r in pitches.items() if r > RESIDENTIAL_MAX_RISE)
-    if steep >= 20:
-        out.append(f"{steep:.0f} sq ft drawn steeper than {RESIDENTIAL_MAX_RISE}/12")
-    return out
+    return [f"{steep:.0f} sq ft drawn steeper than {RESIDENTIAL_MAX_RISE}/12"] if steep >= 20 else []
 
 
 def normalize_plane_pitches(wf, detail) -> list:
-    """Re-pitch measured-plane facets that break residential building rules
-    to the roof's own pitch (area-weighted among valid facets): planes steeper
-    than RESIDENTIAL_MAX_RISE (walls, tree crowns), and shingled areas below
-    2/12 that the framing stage found to be the pitched roof with bad
-    elevation (detail.framed.unreliable). Surface areas are recomputed from
-    the plan areas. Returns plain-language descriptions of the fixes."""
+    """Re-pitch measured-plane facets steeper than RESIDENTIAL_MAX_RISE
+    (walls, tree crowns) to the roof's own pitch (area-weighted among valid
+    facets). Surface areas are recomputed from the plan areas. Returns
+    plain-language descriptions of the fixes."""
     import math as _m
     try:
         pitches = {f: int(str(p).split("/")[0]) for f, p in wf.face_pitch.items()}
@@ -391,16 +378,9 @@ def normalize_plane_pitches(wf, detail) -> list:
         return []
     wsum = sum(plan.get(f, 0.0) for f in valid) or 1.0
     cons = int(round(sum(r * plan.get(f, 0.0) for f, r in valid.items()) / wsum))
-    framed = getattr(detail, "framed", None)
-    unrel = getattr(framed, "unreliable", None) if framed is not None else None
-    tot = sum(plan.get(f, 0.0) for f in pitches) or 1.0
-    flat_area = sum(plan.get(f, 0.0) for f, r in pitches.items() if r < SHINGLE_MIN_RISE)
-    fix_flat = unrel is not None and unrel.any() and flat_area >= 0.10 * tot
     out = []
     for f, r in pitches.items():
-        bad_steep = r > RESIDENTIAL_MAX_RISE
-        bad_flat = fix_flat and r < SHINGLE_MIN_RISE
-        if not (bad_steep or bad_flat):
+        if r <= RESIDENTIAL_MAX_RISE:
             continue
         pa = plan.get(f, 0.0)
         new_area = pa * _m.sqrt(1.0 + (cons / 12.0) ** 2)
@@ -489,10 +469,7 @@ def _attach_skeleton(m: RoofMeasurements, detail, px_m: float) -> None:
             # covers the footprint. The elevation agreement is reported as the
             # confidence of the plan, never as a reason to draw the measured
             # plane intersections instead.
-            known_fit = known
-            if g.ok and getattr(g, "unreliable", None) is not None and g.unreliable.shape == known.shape:
-                known_fit = known & ~g.unreliable      # elevation the building rules rejected (false flats)
-            support = rgm.plan_support(g.edges, wf.edges, px_m, known=known_fit) if g.ok else {
+            support = rgm.plan_support(g.edges, wf.edges, px_m, known=known) if g.ok else {
                 "support": 0.0, "coverage": 0.0, "plan_len_m": 0.0, "plane_len_m": 0.0}
             len_ratio = support["plan_len_m"] / max(support["plane_len_m"], 1.0)
             # the measured planes decide; height residuals alone are not a judge
@@ -524,9 +501,19 @@ def _attach_skeleton(m: RoofMeasurements, detail, px_m: float) -> None:
                 if by_rules and not supported:
                     m.notes.append(
                         "Framing plan used over the measured planes because the measured-plane model breaks "
-                        "US residential building rules (" + "; ".join(plane_bad) + ").")
+                        "residential building rules (" + "; ".join(plane_bad) + ").")
                     if m.confidence in ("", "HIGH"):
                         m.confidence = "MEDIUM"
+                fs = fit.get("flat_split")
+                if fs:
+                    m.notes.append(
+                        f"Roof layout: a pitched block beside a flat roof section of about {fs['flat_sqft']} sq ft "
+                        f"({fs['junction']}; height step {fs['step_m'] * 39.37:.0f} in). The two are cut along one "
+                        "straight line on the building axis; the flat section is measured as its own facet.")
+                if fit.get("slope_extensions"):
+                    m.notes.append(
+                        f"{fit['slope_extensions']} small bump(s) in the eave line are framed as the continuation of the "
+                        "roof slope beside them (the rafters run on to a lower eave), not as extra hips or valleys.")
                 framing_note = (
                     "Roof model: framing plan. Ridges, hips and valleys are generated from the eave "
                     "line the way the roof is framed (hips from outside corners, valleys from inside "
@@ -609,9 +596,9 @@ def _attach_skeleton(m: RoofMeasurements, detail, px_m: float) -> None:
             fixed = normalize_plane_pitches(wf, detail)
             if fixed:
                 m.notes.append(
-                    "Building-rule pitch correction: " + "; ".join(fixed) + ". Production homes are framed "
-                    "with one pitch per roof; asphalt shingles need 2/12 or steeper and residential roof "
-                    "planes are not steeper than " + str(RESIDENTIAL_MAX_RISE) + "/12. Field verify.")
+                    "Building-rule pitch correction: " + "; ".join(fixed) + ". Residential roof planes are "
+                    "not steeper than " + str(RESIDENTIAL_MAX_RISE) + "/12; steeper readings are walls or "
+                    "trees. Field verify.")
                 if m.confidence in ("", "HIGH"):
                     m.confidence = "MEDIUM"
         # faces: rebuild the facet list from the wireframe (areas include any

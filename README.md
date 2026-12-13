@@ -298,30 +298,40 @@ roofmeasure estimate "3708 Ebony Hollow Pass, Austin, TX 78739"   # prompts for 
 4. If high-resolution DSM data is not available for an address, it falls back
    to roof-segment statistics and clearly flags edge lengths as ESTIMATED.
 
-## US residential building rules (v0.7.1)
+## US residential building rules and the puzzle layout (v0.7.1, v0.7.2)
 
 Production US houses follow well-defined framing standards, and the roof
-model now treats them as hard rules rather than letting noisy elevation data
-override them:
+model treats them as hard rules instead of letting noisy elevation data
+override them. The layout is built like a puzzle from the confident pieces,
+erring toward the simplest roof that fits:
 
 - Eave and rake lines run on the two building axes and meet at 90 degrees
-  (outside) or 270 degrees (inside) only. 45-degree eaves are no longer drawn;
-  a real bay is the rare exception and is field verified.
-- Asphalt shingles need 2:12 or steeper (IRC R905.2.2). A "flat" area the
-  elevation model reports at or above the eave that carries the same shingles
-  as the pitched roof (same color in the aerial) is the pitched roof with bad
-  elevation data (tree shadow, matching failure), not a flat roof. Its heights
-  are excluded from every fit and it is framed with the roof. A low-slope
-  section is kept only when it hangs below the eave (porch, patio cover,
-  carport on a ledger) or reads as a different material (membrane, metal).
-- When the measured-plane model breaks these rules (a shingled area under
-  2/12, or "roof" planes steeper than 18/12, which are walls or trees) and the
-  framed plan passes the geometry QA, the framed plan is used and the report
-  says why.
+  (outside) or 270 degrees (inside) only. Diagonal eave edges are squared off
+  through the outside corner (err long). QA fails `non_square_corner`.
+- Flat beside pitched: when a clean flat plane sits at the pitched roof's eave
+  height (no wall step), the squared house outline is cut into a flat block
+  and a pitched block along one straight line on a building axis, snapped to a
+  house corner. The pitched roof drains onto the flat roof across that line; a
+  wall step of 0.45 m or more makes it flashing. If that layout fails QA the
+  flat is retried as a lower level (the old behaviour), and the better plan
+  wins. A lower flat hung on the wall (garage, porch) stays a lower level.
+- Clean blocks: a pitched block is framed on its largest inscribed rectangle.
+  Strips narrower than 1.5 m beside the cut go to the flat roof; a bump in the
+  eave line is framed as the continuation of the slope beside it (the rafters
+  run on to a lower eave), never as extra hips and valleys.
+- Gable or hip comes from the evidence: gable ends where the elevation model
+  shows a tent profile (scored on the confident pixels only), hips otherwise.
+  A gable layout that fails with dangling lines or a shading mismatch is
+  retried as a plain equal-pitch hip roof, used only if it passes every rule.
+- A framed plan that passes QA wins over a measured-plane wireframe with
+  planes steeper than 18/12 (walls, tree crowns); in the plane fallback those
+  facets are re-pitched to the roof's pitch with a report note.
 
-Trigger: 1136 Leona St, Austin TX (Dec 12 2026). Under a tree shadow the
-elevation model read half of a 4/12 cross-hip roof as dead flat; v0.7.0 drew
-it as a 0/12 or 1/12 section. v0.7.1 frames the whole roof at 4/12.
+Trigger: 1136 Leona St, Austin TX (Dec 12 2026), an open gable roof beside a
+flat roof, half under a tree shadow. v0.7.0 drew the flat as a loose 0/12
+region with a misplaced valley; v0.7.1 draws the flat block, the open gable
+(34 ft ridge centred, rakes at both ends, no hips) and the north-east bump on
+the east slope. Austin confirmed the eave lines and the gable-to-flat layout.
 
 ## Accuracy notes
 

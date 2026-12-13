@@ -193,60 +193,6 @@ def flat_sections(labels: np.ndarray, planes: dict, px: float, roof_rise: int | 
     return out
 
 
-FLAT_BELOW_EAVE_M = 0.20       # a porch / carport / patio cover hangs at least this far below the eave
-MATERIAL_CHROMA_TOL = 0.025    # chromaticity distance under which two roof areas are the same shingle
-MATERIAL_MIN_PX = 150
-
-
-def _lit_chroma(rgb: np.ndarray, region: np.ndarray):
-    """Median chromaticity (r, g share) and brightness of the sunlit part of a
-    region, or None when too little of it is lit (tree shadow)."""
-    if region.sum() < MATERIAL_MIN_PX:
-        return None
-    pix = rgb[region].astype(float)
-    lum = pix.mean(axis=1)
-    thr = max(np.percentile(lum, 50), 70.0)       # ignore shadowed pixels
-    lit = pix[lum >= thr]
-    if len(lit) < MATERIAL_MIN_PX:
-        return None
-    ssum = lit.sum(axis=1, keepdims=True) + 1e-6
-    ch = np.median(lit / ssum, axis=0)
-    return float(ch[0]), float(ch[1]), float(np.median(lit.mean(axis=1)))
-
-
-def flat_is_buildable(reg: np.ndarray, pitched: np.ndarray, dsm: np.ndarray, z_eave: float,
-                      px: float, rgb: np.ndarray | None, known: np.ndarray | None = None):
-    """US residential building rules for a low-slope section found inside a
-    pitched roof's footprint. Returns (keep_as_flat, reason).
-
-    Asphalt shingles may only be installed at 2:12 or steeper (IRC R905.2.2),
-    and a low-slope roof tied into a pitched roof is framed one of two ways:
-      * hung below the eave on a ledger (porch, patio cover, carport): its
-        surface sits clearly below the pitched roof's eave, or
-      * a separate low-slope roof (membrane, rolled roofing, metal) on its own
-        walls, which reads as a different material from the shingles.
-    A "flat" area at or above the eave that carries the same shingles as the
-    pitched roof fits neither: it is the pitched roof, and the elevation model
-    failed there (tree shadow, image-matching failure).
-    """
-    zf = float(np.median(dsm[reg]))
-    if zf <= z_eave - FLAT_BELOW_EAVE_M:
-        return True, {"keep": True, "rule": "below eave", "drop_m": round(z_eave - zf, 2)}
-    if rgb is None or getattr(rgb, "shape", (0,))[:2] != reg.shape:
-        return True, {"keep": True, "rule": "no imagery", "drop_m": round(z_eave - zf, 2)}
-    a = _lit_chroma(rgb, reg)
-    ref = pitched if known is None else (pitched & known)
-    b = _lit_chroma(rgb, ref) or _lit_chroma(rgb, pitched)
-    if a is None or b is None:
-        return True, {"keep": True, "rule": "material unreadable", "drop_m": round(z_eave - zf, 2)}
-    dist = math.hypot(a[0] - b[0], a[1] - b[1])
-    bright = a[2] / max(b[2], 1.0)
-    same = dist <= MATERIAL_CHROMA_TOL and 0.7 <= bright <= 1.4
-    return (not same), {"keep": not same, "rule": "same shingle as pitched roof" if same else "different material",
-                        "chroma_dist": round(dist, 4), "bright_ratio": round(bright, 2),
-                        "drop_m": round(z_eave - zf, 2)}
-
-
 def gable_edges(outline: np.ndarray, dsm: np.ndarray, mask: np.ndarray, z_eave: float,
                 px: float, tan: float) -> dict:
     """Gable ends along the outline: {edge index: (t0, t1, peak_m)}.
@@ -748,7 +694,7 @@ def build_roof_graph(outline_px: np.ndarray, px_x: float, px_y: float, rise: int
 
 
 def add_flat_structure(g: RoofGraph, poly_px: np.ndarray, px_x: float, px_y: float,
-                       fid: int, shared_with_main: np.ndarray | None = None) -> None:
+                       fid: int, shared_with_main: np.ndarray | None = None, drop_shared: bool = False) -> None:
     """Add a flat section as its own facet: its free edges are eaves, edges
     along the pitched roof's wall are flashing."""
     n = len(poly_px)
@@ -768,13 +714,18 @@ def add_flat_structure(g: RoofGraph, poly_px: np.ndarray, px_x: float, px_y: flo
             continue
         kind = "eave"
         if shared_with_main is not None:
-            mid = (a + b) / 2
-            y, x = int(round(mid[0])), int(round(mid[1]))
             h, w = shared_with_main.shape
-            # if the pitched roof is within 0.5 m on either side, this is the wall junction
+            # if the pitched roof is within 0.5 m on either side of the whole
+            # edge (both ends and the middle), this is the junction with it
             r = max(int(0.5 / px_x), 2)
-            y0, y1 = max(y - r, 0), min(y + r + 1, h); x0, x1 = max(x - r, 0), min(x + r + 1, w)
-            if shared_with_main[y0:y1, x0:x1].any():
+
+            def near(pt):
+                y, x = int(round(pt[0])), int(round(pt[1]))
+                y0, y1 = max(y - r, 0), min(y + r + 1, h); x0, x1 = max(x - r, 0), min(x + r + 1, w)
+                return bool(shared_with_main[y0:y1, x0:x1].any())
+            if near((a + b) / 2) and near(a + (b - a) * 0.1) and near(a + (b - a) * 0.9):
+                if drop_shared:
+                    continue          # no wall: the pitched roof's eave is the shared line
                 kind = "flashing"
         g.edges.append(GEdge(kind, tuple(a), tuple(b), round(plan * M_TO_FT, 1), round(plan * M_TO_FT, 1), (fid,)))
     _totals(g)
@@ -979,7 +930,7 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
                   force_flat: bool = False, ground: np.ndarray | None = None,
                   known: np.ndarray | None = None, partition: bool = False, no_gables: bool = False,
                   forbid_gable_near: np.ndarray | None = None, wall_gable_near: np.ndarray | None = None,
-                  rgb: np.ndarray | None = None) -> RoofGraph:
+                  rgb: np.ndarray | None = None, flat_split: bool = True) -> RoofGraph:
     """Full framing-model roof for one footprint.
 
     1. Flat sections known from the fitted planes are cut out first (stage A).
@@ -1008,8 +959,7 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
         main &= (dsm - ground) > MIN_ROOF_HEIGHT_M
         main = _largest_component(main) if main.any() else main
     lower_regions = []
-    flat_checks = []
-    unreliable = np.zeros_like(roof, dtype=bool)   # footprint whose elevation failed the building rules
+    main0 = main.copy()                            # footprint before any flat section is cut out
     d_orig = _edt(roof, px)
     gm = _grad_mag(dsm, px)
     have_planes = labels is not None and planes is not None
@@ -1032,15 +982,6 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
                     if not (grown & ~reg).any():
                         break
                     reg |= grown
-                keep, why = flat_is_buildable(reg, main & ~reg, dsm, ze0, px, rgb, known)
-                flat_checks.append(why)
-                if not keep:
-                    # same shingled roof, elevation unreliable there (tree
-                    # shadow, matching failure): keep it in the pitched system
-                    # and keep its heights out of every fit
-                    known = known & ~reg
-                    unreliable |= reg
-                    continue
                 lower_regions.append((reg, True))
                 main &= ~reg
             if lower_regions:
@@ -1074,12 +1015,6 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
                 reg |= grown
             if reg.sum() * px * px < LOWER_SECTION_MIN_M2 * 1.5:
                 continue
-            keep, why = flat_is_buildable(reg, main & ~reg, dsm, ze0, px, rgb, known)
-            flat_checks.append(why)
-            if not keep:
-                known = known & ~reg
-                unreliable |= reg
-                continue
             lower_regions.append((reg, True))
             main &= ~reg
             added = True
@@ -1087,6 +1022,30 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
             main = _largest_component(main)
     if main.sum() * px * px < 4.0:
         return g
+
+    # ---- puzzle split: one flat section beside the pitched roof. The eave
+    # line of the whole house is squared first; the flat and pitched blocks
+    # are then the two sides of one straight cut on a building axis, so the
+    # pitched block keeps the house's own eaves and the two pieces share one
+    # line (a gable or hip draining onto a flat roof, or a wall between). ----
+    split_flat = None
+    forced_outline = None
+    slope_bumps = []
+    if depth == 0 and not force_flat and flat_split:
+        flats_ = [r for r, f in lower_regions if f]
+        # only a flat at the pitched roof's eave height (no wall between):
+        # a lower flat hung on the wall (garage, porch) stays a lower level
+        if len(flats_) == 1 and abs(_step_into(dsm, flats_[0], main, px)) < WALL_STEP_M:
+            res = split_flat_pitched(main0, flats_[0], main, axis_hint, px)
+            if res is not None:
+                pitched_poly, flat_poly, acc = res
+                step = _step_into(dsm, flats_[0], main, px)
+                core, bumps = core_and_bumps(pitched_poly, axis_hint, px)
+                main = _poly_mask(core, main.shape) & (main0 | main)
+                forced_outline = core
+                slope_bumps = bumps
+                lower_regions = [(r, f) for r, f in lower_regions if r is not flats_[0]]
+                split_flat = (flat_poly, step, acc)
 
     # ---- build, check against the DSM, peel off lower levels, rebuild ----
     model = None; ze = 0.0; tan = 0.0; rise = 0; outline = None; gab = set()
@@ -1106,6 +1065,8 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
             if fixed.geom_type == "Polygon" and not fixed.is_empty:
                 ring = np.array(fixed.exterior.coords[:-1])
                 outline = np.column_stack([-ring[:, 1], ring[:, 0]])
+        if forced_outline is not None and _it == 0:
+            outline = forced_outline.copy()
         ze = eave_height(dsm, main, px, known)
         rise = consensus_rise(labels, planes, main, px) if have_planes else None
         fit_rise, fit_tan, fit_rms = fit_pitch(dsm, main, px, ze, known)
@@ -1215,8 +1176,6 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
         main = _largest_component(main)
     sel = main & known & np.isfinite(model) & (_edt(main, px) > 0.4)
     r = (dsm - model)[sel] if sel.any() else np.array([0.0])
-    g.info["flat_checks"] = flat_checks
-    g.unreliable = unreliable
     g.info.update({"eave_z": round(ze, 2), "fit_rms_m": round(float(np.sqrt(np.mean(r * r))), 2),
                    "p90_m": round(float(np.percentile(np.abs(r), 90)), 2),
                    "bias_m": round(float(np.mean(r)), 2), "lower_regions": len(lower_regions), "depth": depth,
@@ -1237,6 +1196,27 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
                 return gp
     # ---- lower levels ----
     next_fid = 1000 * (depth + 1)
+    ext = 0
+    for bump in slope_bumps:
+        ext += add_slope_extension(g, bump, px_x, px_y)
+    if ext:
+        g.info["slope_extensions"] = ext
+    if split_flat is not None or slope_bumps:
+        # the house outline (diagram frame, outline QA) is the whole squared
+        # eave line, not only the pitched core
+        full_ring = square_outline(main0, px, axis_hint)
+        if full_ring is not None:
+            g.info["outline_px"] = full_ring
+    if split_flat is not None:
+        fp, step, acc = split_flat
+        sub = RoofGraph()
+        add_flat_structure(sub, fp, px_x, px_y, 9000, shared_with_main=main, drop_shared=step < WALL_STEP_M)
+        if sub.faces:
+            _merge_sub(g, sub, main, px, next_fid, reclassify=False)   # add_flat_structure classified its edges
+            next_fid += 100
+            g.info["flat_split"] = {"flat_sqft": round(_poly_area(np.column_stack([fp[:, 1] * px_x, fp[:, 0] * px_y])) * SQM_TO_SQFT),
+                                    "step_m": round(step, 2), "cut_accuracy": round(acc, 3),
+                                    "junction": "wall (flashing)" if step >= WALL_STEP_M else "pitched roof drains onto the flat roof"}
     for reg, is_flat in lower_regions:
         if depth + 1 >= MAX_LEVELS:
             break
@@ -1248,6 +1228,288 @@ def generate_roof(dsm: np.ndarray, roof: np.ndarray, px_x: float, px_y: float,
         next_fid += 100
     _totals(g)
     return g
+
+
+WALL_STEP_M = 0.45      # height step across a junction that means a wall (flashing), not a roof edge
+SPLIT_MIN_ACCURACY = 0.88
+PITCHED_MIN_WIDTH_M = 1.5    # narrowest strip framed as part of a pitched block
+BUMP_MIN_WIDTH_M = 0.6       # narrower leftovers beside a core block are rounding slivers
+
+
+def square_outline(mask: np.ndarray, px: float, axis_hint: float | None):
+    """The squared eave line of a footprint mask (same steps as the framing
+    loop): regularize, drop small jogs, square diagonals through the outside
+    corner, snap to the axes, repair. Returns a (y, x) px ring or None."""
+    from .vectorize import trace_boundary
+    from .wireframe import regularize_outline
+    if mask.sum() < 20:
+        return None
+    outline = regularize_outline(trace_boundary(mask), px, axis_hint=axis_hint)
+    if len(outline) < 3:
+        return None
+    outline = simplify_outline(outline, px, MIN_JOG_M)
+    outline = rectilinearize(outline, axis_hint, px=px)
+    outline = orthogonalize_outline(outline, axis_hint, px)
+    if not _valid_ring(outline):
+        from shapely.geometry import Polygon
+        fixed = Polygon(np.column_stack([outline[:, 1], -outline[:, 0]])).buffer(0)
+        if fixed.geom_type == "MultiPolygon":
+            fixed = max(fixed.geoms, key=lambda q: q.area)
+        if fixed.geom_type != "Polygon" or fixed.is_empty:
+            return None
+        ring = np.array(fixed.exterior.coords[:-1])
+        outline = np.column_stack([-ring[:, 1], ring[:, 0]])
+    return outline
+
+
+def _poly_mask(poly_px: np.ndarray, shape) -> np.ndarray:
+    from PIL import Image, ImageDraw
+    im = Image.new("1", (shape[1], shape[0]), 0)
+    ImageDraw.Draw(im).polygon([(float(p[1]), float(p[0])) for p in poly_px], fill=1, outline=1)
+    return np.array(im, dtype=bool)
+
+
+def split_flat_pitched(full_mask: np.ndarray, flat_mask: np.ndarray, pitched_mask: np.ndarray,
+                       axis_deg: float | None, px: float):
+    """Cut the squared house outline into a flat block and a pitched block
+    with one straight line on a building axis (the puzzle approach: the
+    confident pieces, the house's eave line and the flat plane, fix the
+    layout; the junction between them is a single line, as built).
+
+    Returns (pitched_poly, flat_poly, accuracy) as (y, x) px rings, or None
+    when no single axis-aligned cut separates the two (accuracy below
+    SPLIT_MIN_ACCURACY) or either piece is too small."""
+    from shapely.geometry import Polygon
+    outline = square_outline(full_mask, px, axis_deg)
+    if outline is None:
+        return None
+    th = math.radians(axis_deg or 0.0)
+    ca, sa = math.cos(th), math.sin(th)
+    fy, fx = np.nonzero(flat_mask)
+    py_, px_ = np.nonzero(pitched_mask & ~flat_mask)
+    if len(fy) < 50 or len(py_) < 50:
+        return None
+    best = None
+    for name in ("u", "v"):
+        if name == "u":
+            cf = fx * ca + fy * sa; cp = px_ * ca + py_ * sa
+        else:
+            cf = -fx * sa + fy * ca; cp = -px_ * sa + py_ * ca
+        allc = np.concatenate([cf, cp])
+        for t in np.percentile(allc, np.linspace(3, 97, 95)):
+            for side in (1.0, -1.0):
+                acc = (float((side * (cf - t) < 0).sum()) + float((side * (cp - t) >= 0).sum())) / (len(cf) + len(cp))
+                if best is None or acc > best[0]:
+                    best = (acc, name, float(t), side)
+    acc, name, t, side = best
+    if acc < SPLIT_MIN_ACCURACY:
+        return None
+    # the junction is framed at a corner of the house, not part way along a
+    # wall: snap the cut to the nearest outline corner within 1.5 m
+    if name == "u":
+        vc = outline[:, 1] * ca + outline[:, 0] * sa
+    else:
+        vc = -outline[:, 1] * sa + outline[:, 0] * ca
+    near = vc[np.abs(vc - t) <= 1.5 / px]
+    if len(near):
+        t2 = float(near[np.argmin(np.abs(near - t))])
+        cf2 = (fx * ca + fy * sa) if name == "u" else (-fx * sa + fy * ca)
+        cp2 = (px_ * ca + py_ * sa) if name == "u" else (-px_ * sa + py_ * ca)
+        acc2 = (float((side * (cf2 - t2) < 0).sum()) + float((side * (cp2 - t2) >= 0).sum())) / (len(cf2) + len(cp2))
+        if acc2 >= acc - 0.05:
+            t, acc = t2, acc2
+    BIG = 1e5
+
+    def uv_to_xy(u, v):
+        return (u * ca - v * sa, u * sa + v * ca)
+
+    def half(lo, hi):
+        if name == "u":
+            pts = [(lo, -BIG), (hi, -BIG), (hi, BIG), (lo, BIG)]
+        else:
+            pts = [(-BIG, lo), (BIG, lo), (BIG, hi), (-BIG, hi)]
+        return Polygon([uv_to_xy(u, v) for u, v in pts])
+
+    flat_h = half(-BIG, t) if side > 0 else half(t, BIG)
+    pit_h = half(t, BIG) if side > 0 else half(-BIG, t)
+    P = Polygon(np.column_stack([outline[:, 1], outline[:, 0]])).buffer(0)
+
+    def largest(q):
+        if q.geom_type in ("MultiPolygon", "GeometryCollection"):
+            polys = [r for r in q.geoms if r.geom_type == "Polygon"]
+            q = max(polys, key=lambda r: r.area) if polys else None
+        if q is None or q.geom_type != "Polygon" or q.is_empty:
+            return None
+        return q
+
+    def ring(q):
+        q = q.simplify(0.5)
+        c = np.array(q.exterior.coords[:-1])
+        return np.column_stack([c[:, 1], c[:, 0]])
+
+    qf, qp = largest(P.intersection(flat_h)), largest(P.intersection(pit_h))
+    if qf is None or qp is None:
+        return None
+    # simplicity: a pitched block is framed as a clean block. Strips of it
+    # narrower than PITCHED_MIN_WIDTH_M (a notch corner left beside the cut)
+    # cannot carry a roof plane and go to the flat roof they adjoin.
+    r = PITCHED_MIN_WIDTH_M / 2.0 / px
+    opened = largest(qp.buffer(-r, join_style=2).buffer(r, join_style=2).intersection(qp))
+    if opened is not None and opened.area >= 0.8 * qp.area:
+        rest = qp.difference(opened)
+        merged = largest(qf.union(rest).buffer(0.01, join_style=2).buffer(-0.01, join_style=2))
+        if merged is not None:
+            qf, qp = merged, opened
+    fp, pp = ring(qf), ring(qp)
+    if fp is None or pp is None:
+        return None
+    a_f = _poly_area(np.column_stack([fp[:, 1] * px, fp[:, 0] * px]))
+    a_p = _poly_area(np.column_stack([pp[:, 1] * px, pp[:, 0] * px]))
+    if a_f < LOWER_SECTION_MIN_M2 or a_p < 8.0:
+        return None
+    return pp, fp, acc
+
+
+def core_and_bumps(poly_px: np.ndarray, axis_deg: float | None, px: float):
+    """Split a rectilinear block outline into its largest inscribed
+    axis-aligned rectangle (the core, framed as one hip or gable block) and
+    the pieces outside it (bumps, framed as extensions of the slope they
+    adjoin). Returns (core ring, [bump rings]); the core is the whole
+    outline when the shape is already a rectangle or no clean core exists."""
+    from shapely.geometry import Polygon
+    P = np.asarray(poly_px, float)
+    if len(P) <= 4:
+        return P, []
+    th = math.radians(axis_deg or 0.0)
+    ca, sa = math.cos(th), math.sin(th)
+    U = P[:, 1] * ca + P[:, 0] * sa
+    V = -P[:, 1] * sa + P[:, 0] * ca
+    poly = Polygon(np.column_stack([U, V])).buffer(0)
+    if poly.is_empty or poly.geom_type != "Polygon":
+        return P, []
+
+    def uniq(a):
+        a = np.sort(a); out = [a[0]]
+        for x in a[1:]:
+            if x - out[-1] > 2.0:
+                out.append(x)
+        return out
+    us, vs = uniq(U), uniq(V)
+    best = None
+    for i in range(len(us)):
+        for j in range(i + 1, len(us)):
+            for k in range(len(vs)):
+                for l in range(k + 1, len(vs)):
+                    r = Polygon([(us[i], vs[k]), (us[j], vs[k]), (us[j], vs[l]), (us[i], vs[l])])
+                    if r.difference(poly).area <= 0.01 * r.area and (best is None or r.area > best.area):
+                        best = r
+    if best is None or best.area >= 0.99 * poly.area or best.area < 0.6 * poly.area:
+        return P, []
+
+    def to_yx(q):
+        c = np.array(q.exterior.coords[:-1])
+        u, v = c[:, 0], c[:, 1]
+        x = u * ca - v * sa; y = u * sa + v * ca
+        return np.column_stack([y, x])
+    rest = poly.difference(best)
+    parts = list(rest.geoms) if rest.geom_type == "MultiPolygon" else [rest]
+    # a bump is something a framer builds: at least BUMP_MIN_WIDTH_M across
+    # (thinner strips are rounding slivers along the core's edges)
+    w = BUMP_MIN_WIDTH_M / 2.0 / px
+    bumps = []
+    for q in parts:
+        if q.geom_type != "Polygon":
+            continue
+        q = q.buffer(-w, join_style=2).buffer(w, join_style=2).intersection(q)
+        qs = list(q.geoms) if q.geom_type in ("MultiPolygon", "GeometryCollection") else [q]
+        for r in qs:
+            if r.geom_type == "Polygon" and not r.is_empty and r.area * px * px >= 0.3:
+                bumps.append(to_yx(r.simplify(0.5)))
+    return to_yx(best), bumps
+
+
+def add_slope_extension(g: "RoofGraph", bump_px: np.ndarray, px_x: float, px_y: float) -> int:
+    """Frame a bump outside the core block as the continuation of the roof
+    plane it adjoins (the rafters run on past the core's eave or rake to the
+    bump's own lower eave), the simplest way a framer covers it: no new
+    ridge, hip or valley. The adjoining face grows by the bump; the core's
+    outline edges along the shared line are removed; the bump's outer edges
+    are eaves where they run level (perpendicular to the slope) and rakes
+    where they run with the slope. Returns 1 when applied."""
+    from shapely.geometry import Polygon, LineString
+    px = (px_x + px_y) / 2.0
+    B = Polygon(np.column_stack([bump_px[:, 1], bump_px[:, 0]])).buffer(0)
+    if B.is_empty or not g.faces:
+        return 0
+    TOL = 0.3                       # px: the bump is cut from the core, so shared lines coincide
+    best, blen = None, 0.0
+    for fid, fp in g.faces.items():
+        F = Polygon(np.column_stack([fp[:, 1], fp[:, 0]])).buffer(0)
+        L = F.buffer(TOL).intersection(B.boundary).length
+        if L > blen:
+            best, blen = fid, L
+    if best is None or blen * px < 0.8:
+        return 0
+    fid = best
+    F = Polygon(np.column_stack([g.faces[fid][:, 1], g.faces[fid][:, 0]])).buffer(0)
+    shared = F.buffer(TOL).intersection(B.boundary)
+    # remove the core's outline edges along the shared line
+    new_edges = []
+    for e in g.edges:
+        if e.kind not in ("eave", "rake", "flashing", "step_flashing"):
+            new_edges.append(e); continue
+        seg = LineString([(e.p0[1], e.p0[0]), (e.p1[1], e.p1[0])])
+        if seg.length < 1e-6:
+            new_edges.append(e); continue
+        cut = seg.difference(shared.buffer(TOL))
+        kept = list(cut.geoms) if cut.geom_type == "MultiLineString" else ([cut] if not cut.is_empty else [])
+        if not kept or abs(sum(k.length for k in kept) - seg.length) < 0.5:
+            if kept:
+                new_edges.append(e)
+            continue
+        ratio_len = e.length_ft / max(e.plan_ft, 1e-6)
+        for k in kept:
+            if k.length * px < 0.15:
+                continue
+            (x0, y0), (x1, y1) = k.coords[0], k.coords[-1]
+            plan_ft = k.length * px * M_TO_FT
+            new_edges.append(GEdge(e.kind, (y0, x0), (y1, x1), round(plan_ft * ratio_len, 1), round(plan_ft, 1), e.faces))
+    g.edges = new_edges
+    # the bump's own outer edges
+    dy, dx = g.face_downslope.get(fid, (0.0, 0.0))
+    nrm = math.hypot(dy, dx)
+    tan = math.tan(math.radians(g.face_slope_deg.get(fid, 0.0)))
+    ring = np.asarray(bump_px, float)
+    n = len(ring)
+    for i in range(n):
+        a, b = ring[i], ring[(i + 1) % n]
+        seg = LineString([(a[1], a[0]), (b[1], b[0])])
+        outer = seg.difference(F.buffer(TOL))
+        parts = list(outer.geoms) if outer.geom_type == "MultiLineString" else ([outer] if not outer.is_empty else [])
+        for k in parts:
+            if k.length * px < 0.15:
+                continue
+            (x0, y0), (x1, y1) = k.coords[0], k.coords[-1]
+            vy, vx = y1 - y0, x1 - x0
+            vl = math.hypot(vy, vx) or 1.0
+            along = abs((vy * dy + vx * dx) / (vl * nrm)) if nrm > 1e-9 else 0.0
+            plan_ft = vl * px * M_TO_FT
+            if along > 0.7:            # runs with the slope: a rake
+                g.edges.append(GEdge("rake", (y0, x0), (y1, x1), round(plan_ft * math.sqrt(1 + tan * tan), 1), round(plan_ft, 1), (fid,)))
+            else:                      # level: the extension's eave
+                g.edges.append(GEdge("eave", (y0, x0), (y1, x1), round(plan_ft, 1), round(plan_ft, 1), (fid,)))
+    # grow the face
+    U = F.union(B).buffer(0.5, join_style=2).buffer(-0.5, join_style=2)
+    if U.geom_type == "Polygon":
+        c = np.array(U.simplify(0.5).exterior.coords[:-1])
+        g.faces[fid] = np.column_stack([c[:, 1], c[:, 0]])
+    add_m2 = B.area * px_x * px_y
+    g.face_plan_sqft[fid] = g.face_plan_sqft.get(fid, 0.0) + add_m2 * SQM_TO_SQFT
+    g.face_area_sqft[fid] = g.face_area_sqft.get(fid, 0.0) + add_m2 * SQM_TO_SQFT * math.sqrt(1 + tan * tan)
+    fpts = g.faces[fid]
+    g.face_centroids[fid] = (float(fpts[:, 0].mean()), float(fpts[:, 1].mean()))
+    _totals(g)
+    return 1
 
 
 def _step_into(dsm: np.ndarray, reg: np.ndarray, rest: np.ndarray, px: float = 0.1) -> float:
@@ -1266,7 +1528,8 @@ def _step_into(dsm: np.ndarray, reg: np.ndarray, rest: np.ndarray, px: float = 0
     return float(np.median(dsm[band_rest]) - np.median(dsm[band_reg]))
 
 
-def _merge_sub(g: RoofGraph, sub: RoofGraph, main_mask: np.ndarray, px: float, base_fid: int) -> None:
+def _merge_sub(g: RoofGraph, sub: RoofGraph, main_mask: np.ndarray, px: float, base_fid: int,
+               reclassify: bool = True) -> None:
     """Add a lower roof level: its outline edges that run along the upper
     roof's footprint become flashing (sloped against the wall: step
     flashing); everything else is kept as is."""
@@ -1274,7 +1537,7 @@ def _merge_sub(g: RoofGraph, sub: RoofGraph, main_mask: np.ndarray, px: float, b
     r = max(int(0.5 / px), 2)
     for e in sub.edges:
         kind = e.kind
-        if kind in ("eave", "rake"):
+        if reclassify and kind in ("eave", "rake"):
             mid = ((e.p0[0] + e.p1[0]) / 2, (e.p0[1] + e.p1[1]) / 2)
             y, x = int(round(mid[0])), int(round(mid[1]))
             y0, y1 = max(y - r, 0), min(y + r + 1, h); x0, x1 = max(x - r, 0), min(x + r + 1, w)
